@@ -1,8 +1,10 @@
 import collections
 import http.client
 import re
+import shutil
 import sys
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
@@ -17,6 +19,12 @@ USER_AGENT = "SpeculaTitleIndex/1 (+https://github.com/thirdshift-inc/specula-in
 FETCH_ATTEMPTS = 3
 FETCH_TIMEOUT_SECONDS = 900
 RETRY_PAUSE_SECONDS = 10
+RATE_LIMIT_PAUSES_SECONDS = (15, 30, 60, 120)
+RATE_LIMITED = "rate limited"
+CUT_OFF_MARK = b"An error has occurred while exporting the query result"
+TAIL_BYTES = 4096
+LABEL_ORIGINAL_ALONE = 30
+LABEL_ORIGINAL_GROUP = 40
 
 CLASSES = {
     "Q11424": "film",
@@ -118,16 +126,11 @@ QUERIES = {
         "?item wdt:P364 ?value . OPTIONAL { ?value wdt:P218 ?code }", "?item ?value ?code"),
     "label_en": _pairs("?item rdfs:label ?value . FILTER (LANG(?value) = \"en\")"),
     "alias_en": _pairs("?item skos:altLabel ?value . FILTER (LANG(?value) = \"en\")"),
-    "label_original": _pairs(
-        "?item wdt:P364 ?language . ?language wdt:P218 ?code . "
-        "?item rdfs:label ?value . FILTER (LANG(?value) = ?code)"),
+    "label_original": Query("?item ?value", ""),
     "genre": _pairs("?item wdt:P136 ?value ."),
     "genre_label_en": _labels(GENRE_OF_ITEM),
     "seasons": _pairs("?item wdt:P2437 ?value ."),
-    "cast": _pairs(
-        "?item p:P161 ?statement . ?statement ps:P161 ?value ; a wikibase:BestRank . "
-        "OPTIONAL { ?statement pq:P1545 ?ordinal }",
-        "?item ?value ?ordinal"),
+    "cast": Query("?item ?value ?ordinal", ""),
     "director": _pairs("?item wdt:P57 ?value ."),
     "entity_label_en": _labels(RELATED_ENTITY),
     "entity_fame": _select("?entity ?value", f"{RELATED_ENTITY} ?entity wikibase:sitelinks ?value ."),
@@ -139,10 +142,7 @@ QUERIES = {
     "country": _pairs(
         "?item wdt:P495 ?value . OPTIONAL { ?value wdt:P297 ?code }", "?item ?value ?code"),
     "country_label_en": _labels(COUNTRY_OF_ITEM),
-    "duration": _pairs(
-        "?item p:P2047 ?statement . ?statement a wikibase:BestRank ; psv:P2047 ?amount . "
-        "?amount wikibase:quantityAmount ?value ; wikibase:quantityUnit ?unit .",
-        "?item ?value ?unit"),
+    "duration": Query("?item ?value ?unit", ""),
     "episodes": _pairs("?item wdt:P1113 ?value ."),
     "snapshot": _select("?value", "wikibase:Dump schema:dateModified ?value .", over_members=False),
 }
@@ -156,40 +156,207 @@ class MalformedAnswer(ValueError):
     pass
 
 
-def fetch(name, endpoint, cache, refresh=False):
-    path = cache / f"{name}.tsv"
+class CutOffAnswer(OSError):
+    pass
+
+
+def _refuse_cut_off(partial):
+    # A query that times out mid-answer keeps its 200 and ends with this line instead of its rows.
+    with open(partial, "rb") as answer:
+        answer.seek(0, 2)
+        answer.seek(max(0, answer.tell() - TAIL_BYTES))
+        if CUT_OFF_MARK in answer.read():
+            raise CutOffAnswer("the answer was cut off")
+
+
+def _reason(error):
+    # nginx answers 429 past its request limit, QLever answers 429 to a query over its 30 s limit.
+    if not isinstance(error, urllib.error.HTTPError) or error.code != 429:
+        return str(error)
+    try:
+        return "query timed out" if b"timed out" in error.read() else RATE_LIMITED
+    except (OSError, http.client.HTTPException):
+        return RATE_LIMITED
+
+
+def _download(name, text, endpoint, path, refresh):
     if path.exists() and not refresh:
         return path
-    body = urllib.parse.urlencode({"query": QUERIES[name].text, "action": "tsv_export"}).encode()
+    body = urllib.parse.urlencode({"query": text, "action": "tsv_export"}).encode()
     request = urllib.request.Request(endpoint, data=body, headers={
         "User-Agent": USER_AGENT,
         "Accept": "text/tab-separated-values",
         "Content-Type": "application/x-www-form-urlencoded",
     })
     partial = path.with_suffix(".part")
-    for attempt in range(1, FETCH_ATTEMPTS + 1):
+    pauses = iter(RATE_LIMIT_PAUSES_SECONDS)
+    attempt = 1
+    while attempt <= FETCH_ATTEMPTS:
         started = time.monotonic()
         try:
             with urllib.request.urlopen(request, timeout=FETCH_TIMEOUT_SECONDS) as response, \
                     open(partial, "wb") as out:
                 while chunk := response.read(1 << 20):
                     out.write(chunk)
+            _refuse_cut_off(partial)
             partial.replace(path)
             print(f"{name}: {path.stat().st_size / 1e6:.1f} MB in "
                   f"{time.monotonic() - started:.1f} s", file=sys.stderr)
             return path
         except (OSError, http.client.HTTPException) as error:
-            print(f"{name}: attempt {attempt} failed: {error}", file=sys.stderr)
+            reason = _reason(error)
+            if reason == RATE_LIMITED:
+                pause = next(pauses, None)
+                if pause is None:
+                    raise QLeverUnavailable(f"{name}: still rate limited by {endpoint}") from error
+                print(f"{name}: rate limited, waiting {pause} s", file=sys.stderr)
+                time.sleep(pause)
+                continue
+            print(f"{name}: attempt {attempt} failed: {reason}", file=sys.stderr)
             if attempt < FETCH_ATTEMPTS:
                 time.sleep(RETRY_PAUSE_SECONDS * attempt)
+            attempt += 1
     raise QLeverUnavailable(f"{name}: no answer from {endpoint} after {FETCH_ATTEMPTS} attempts")
+
+
+def fetch(name, endpoint, cache, refresh=False):
+    return _download(name, QUERIES[name].text, endpoint, cache / f"{name}.tsv", refresh)
+
+
+def _check_header(answer, path, query):
+    header = [name.lstrip("?") for name in answer.readline().rstrip("\n").split("\t")]
+    if header != query.header:
+        raise MalformedAnswer(f"{path.name}: header {header}, expected {query.header}")
+
+
+def _label_original_alone(code):
+    return _pairs(
+        f"?item wdt:P364 ?language . ?language wdt:P218 \"{code}\" . "
+        f"?item rdfs:label ?value . FILTER (LANG(?value) = \"{code}\")")
+
+
+def _label_original_group(codes):
+    listed = " ".join(f"\"{code}\"" for code in codes)
+    return _pairs(
+        f"VALUES ?code {{ {listed} }} ?item wdt:P364 ?language . ?language wdt:P218 ?code . "
+        f"?item rdfs:label ?value . FILTER (LANG(?value) = ?code)")
+
+
+def _label_original_parts(cache):
+    titles = collections.Counter(
+        code
+        for _, _, (code, _) in rows(cache / "original_language.tsv", QUERIES["original_language"])
+        if code)
+    codes = []
+    for code, _ in sorted(titles.items(), key=lambda entry: (-entry[1], entry[0])):
+        if re.fullmatch(r"[a-z]+", code):
+            codes.append(code)
+        else:
+            print(f"label_original: skipping language code {code!r}", file=sys.stderr)
+    for code in codes[:LABEL_ORIGINAL_ALONE]:
+        yield code, _label_original_alone(code)
+    rest = codes[LABEL_ORIGINAL_ALONE:]
+    for start in range(0, len(rest), LABEL_ORIGINAL_GROUP):
+        group = rest[start:start + LABEL_ORIGINAL_GROUP]
+        yield f"group-{start // LABEL_ORIGINAL_GROUP + 1}", _label_original_group(group)
+
+
+def fetch_label_original(endpoint, cache, refresh=False):
+    # As one query this sits at QLever's 30 s limit, so it is asked a few languages at a time.
+    path = cache / "label_original.tsv"
+    if path.exists() and not refresh:
+        return path
+    parts = cache / "label_original"
+    parts.mkdir(exist_ok=True)
+    partial = path.with_suffix(".part")
+    query = QUERIES["label_original"]
+    with open(partial, "w", encoding="utf-8") as out:
+        out.write("\t".join(query.variables.split()) + "\n")
+        for part, part_query in _label_original_parts(cache):
+            answer_path = _download(f"label_original {part}", part_query.text,
+                                    endpoint, parts / f"{part}.tsv", refresh)
+            with open(answer_path, encoding="utf-8") as answer:
+                _check_header(answer, answer_path, query)
+                shutil.copyfileobj(answer, out)
+    partial.replace(path)
+    return path
+
+
+CAST_MEMBERS = _pairs("?item wdt:P161 ?value .")
+CAST_ORDINALS = _pairs(
+    "?item p:P161 ?statement . ?statement ps:P161 ?value ; pq:P1545 ?ordinal .",
+    "?item ?value ?ordinal")
+
+
+def fetch_cast(endpoint, cache, refresh=False):
+    # Asking for BestRank statements times out; wdt:P161 already holds only the best rank.
+    path = cache / "cast.tsv"
+    if path.exists() and not refresh:
+        return path
+    parts = cache / "cast"
+    parts.mkdir(exist_ok=True)
+    members = _download("cast members", CAST_MEMBERS.text, endpoint, parts / "members.tsv", refresh)
+    ordinals = _download(
+        "cast ordinals", CAST_ORDINALS.text, endpoint, parts / "ordinals.tsv", refresh)
+    ordinals_of = collections.defaultdict(list)
+    with open(ordinals, encoding="utf-8") as answer:
+        _check_header(answer, ordinals, CAST_ORDINALS)
+        for line in answer:
+            item, value, ordinal = line.rstrip("\n").split("\t")
+            ordinals_of[item, value].append(ordinal)
+    partial = path.with_suffix(".part")
+    with open(members, encoding="utf-8") as answer, open(partial, "w", encoding="utf-8") as out:
+        _check_header(answer, members, CAST_MEMBERS)
+        out.write("\t".join(QUERIES["cast"].variables.split()) + "\n")
+        for line in answer:
+            item, value = line.rstrip("\n").split("\t")
+            for ordinal in ordinals_of.get((item, value), ("",)):
+                out.write(f"{item}\t{value}\t{ordinal}\n")
+    partial.replace(path)
+    return path
+
+
+DURATION_BEST = _pairs("?item wdt:P2047 ?value .")
+DURATION_ALL_RANKS = _pairs(
+    "?item p:P2047 ?statement . ?statement psv:P2047 ?amount . "
+    "?amount wikibase:quantityAmount ?value ; wikibase:quantityUnit ?unit .",
+    "?item ?value ?unit")
+
+
+def fetch_duration(endpoint, cache, refresh=False):
+    # Like cast, but the unit is only on a statement, kept if wdt:P2047 holds its amount.
+    path = cache / "duration.tsv"
+    if path.exists() and not refresh:
+        return path
+    parts = cache / "duration"
+    parts.mkdir(exist_ok=True)
+    best = _download("duration best", DURATION_BEST.text, endpoint, parts / "best.tsv", refresh)
+    every = _download(
+        "duration all ranks", DURATION_ALL_RANKS.text, endpoint, parts / "all.tsv", refresh)
+    with open(best, encoding="utf-8") as answer:
+        _check_header(answer, best, DURATION_BEST)
+        amounts = {line.rstrip("\n") for line in answer}
+    partial = path.with_suffix(".part")
+    with open(every, encoding="utf-8") as answer, open(partial, "w", encoding="utf-8") as out:
+        _check_header(answer, every, DURATION_ALL_RANKS)
+        out.write("\t".join(QUERIES["duration"].variables.split()) + "\n")
+        for line in answer:
+            if line.rsplit("\t", 1)[0] in amounts:
+                out.write(line)
+    partial.replace(path)
+    return path
 
 
 def fetch_all(endpoint, cache, refresh=False):
     cache.mkdir(parents=True, exist_ok=True)
     print(f"querying {endpoint}", file=sys.stderr)
+    composed = {
+        "label_original": fetch_label_original, "cast": fetch_cast, "duration": fetch_duration}
     for name in QUERIES:
-        fetch(name, endpoint, cache, refresh)
+        if name in composed:
+            composed[name](endpoint, cache, refresh)
+        else:
+            fetch(name, endpoint, cache, refresh)
     return cache
 
 
